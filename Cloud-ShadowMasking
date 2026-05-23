@@ -1,0 +1,865 @@
+//=====================================================
+// GOOGLE EARTH ENGINE
+// SENTINEL-2 CLOUD + SHADOW MASKING/Removal
+// WITH INPUT IMAGE + SPECTRAL SIGNATURES
+//=====================================================
+//-----------------------------------------------------
+// IMPORTANT
+//-----------------------------------------------------
+// Draw polygon manually in GEE
+// Rename it exactly as: qw1
+//-----------------------------------------------------
+//=====================================================
+// 1. LOAD COLLECTIONS
+//=====================================================
+
+var s2 = ee.ImageCollection(
+  'COPERNICUS/S2_SR_HARMONIZED'
+);
+
+var s2cloudless = ee.ImageCollection(
+  'COPERNICUS/S2_CLOUD_PROBABILITY'
+);
+
+//=====================================================
+// 2. INPUT PARAMETERS
+//=====================================================
+
+var startdate = '2026-05-01';
+var enddate   = '2026-07-21';
+
+var cldThresh     = 40;
+var nirDarkThresh = 0.15;
+
+var cloudProjDist = 100;
+
+var buffer = 50;
+
+//=====================================================
+// 3. FILTER SENTINEL-2
+//=====================================================
+
+var filteredS2 = s2
+  .filterBounds(qw1)
+  .filterDate(startdate, enddate)
+  .filter(
+    ee.Filter.lt(
+      'CLOUDY_PIXEL_PERCENTAGE',
+      80
+    )
+  );
+
+print('Filtered S2:', filteredS2);
+
+//=====================================================
+// 4. INPUT IMAGE
+//=====================================================
+/*
+// Create mosaic of all images covering ROI
+var inputImage = filteredS2
+  .median()
+  .clip(qw1.geometry());
+
+print('Input Image:', inputImage);
+
+
+var inputImage = ee.Image(
+  filteredS2.first()
+);
+
+print('Input Image:', inputImage);*/
+
+
+var inputImage = filteredS2
+  .mosaic()
+  .clip(qw1.geometry());
+
+print('Input Image:', inputImage);
+
+//=====================================================
+// 5. CLOUD + SHADOW MASK FUNCTION
+//=====================================================
+
+function addCloudShadowMask(img) {
+
+  //---------------------------------------------------
+  // CLOUD PROBABILITY IMAGE
+  //---------------------------------------------------
+  var cloudProbImg = s2cloudless
+    .filterBounds(qw1)
+    .filterDate(
+      ee.Date(img.get('system:time_start'))
+        .advance(-1, 'hour'),
+
+      ee.Date(img.get('system:time_start'))
+        .advance(1, 'hour')
+    )
+    .first();
+
+  cloudProbImg = ee.Image(cloudProbImg);
+
+  //---------------------------------------------------
+  // CLOUD MASK
+  //---------------------------------------------------
+  var clouds = cloudProbImg
+    .select('probability')
+    .gt(cldThresh);
+
+  //---------------------------------------------------
+  // DARK PIXELS
+  //---------------------------------------------------
+  var darkPixels = img
+    .select('B8')
+    .divide(10000)
+    .lt(nirDarkThresh);
+
+  //---------------------------------------------------
+  // SHADOW DIRECTION
+  //---------------------------------------------------
+  var azimuth = ee.Number(
+    img.get('MEAN_SOLAR_AZIMUTH_ANGLE')
+  );
+
+  var shadowAzimuth = ee.Number(90)
+    .subtract(azimuth);
+
+  //---------------------------------------------------
+  // CLOUD PROJECTION
+  //---------------------------------------------------
+  var cloudProjection = clouds
+    .directionalDistanceTransform(
+      shadowAzimuth,
+      cloudProjDist
+    )
+    .reproject({
+      crs: img.select('B8').projection(),
+      scale: 20
+    })
+    .select('distance')
+    .mask();
+
+  //---------------------------------------------------
+  // SHADOW MASK
+  //---------------------------------------------------
+  var shadows = cloudProjection
+    .and(darkPixels);
+
+  //---------------------------------------------------
+  // FINAL CLOUD SHADOW MASK
+  //---------------------------------------------------
+  var cloudShadowMask = clouds
+    .or(shadows);
+
+  //---------------------------------------------------
+  // BUFFER
+  //---------------------------------------------------
+  cloudShadowMask = cloudShadowMask
+    .focal_min(2)
+    .focal_max(buffer / 20);
+
+  //---------------------------------------------------
+  // CLASS BAND
+  //---------------------------------------------------
+  var classBand = ee.Image(0)
+    .where(clouds, 1)
+    .where(shadows, 2)
+    .rename('class');
+
+  //---------------------------------------------------
+  // SCALE BANDS
+  //---------------------------------------------------
+  var scaled = img.select([
+    'B1','B2','B3','B4',
+    'B5','B6','B7','B8',
+    'B8A','B9','B11','B12'
+  ]).divide(10000);
+
+  //---------------------------------------------------
+  // RETURN IMAGE
+  //---------------------------------------------------
+  return scaled
+    .addBands(classBand)
+    .copyProperties(
+    img,
+    ['system:time_start']
+  );
+    
+}
+
+//=====================================================
+// 6. APPLY CLOUD MASKING
+//=====================================================
+
+var s2Masked = filteredS2
+  .map(addCloudShadowMask);
+
+//=====================================================
+// 7. CREATE COMPOSITE
+//=====================================================
+var composite = s2Masked
+  .median()
+  .unmask(0)
+  .clip(qw1.geometry());
+  
+//var composite = s2Masked
+  //.median()
+  //.clip(qw1);
+
+print('Composite:', composite);
+
+//=====================================================
+// 8. NDVI
+//=====================================================
+
+var ndvi = composite
+  .normalizedDifference([
+    'B8',
+    'B4'
+  ])
+  .rename('NDVI');
+
+//=====================================================
+// 9. LAND COVER MASKS
+//=====================================================
+
+var forest = ndvi.gt(0.6);
+
+var nonForest = ndvi.lt(0.3);
+
+var cloudMask = composite
+  .select('class')
+  .eq(1);
+
+var shadowMask = composite
+  .select('class')
+  .eq(2);
+
+//=====================================================
+// 10. SPECTRAL SIGNATURES
+//=====================================================
+
+var bands = [
+  'B2',
+  'B3',
+  'B4',
+  'B8',
+  'B11',
+  'B12'
+];
+
+//-----------------------------------------------------
+// FUNCTION
+//-----------------------------------------------------
+function getSignature(mask, label) {
+
+  var stats = composite
+    .select(bands)
+    .updateMask(mask)
+    .reduceRegion({
+
+      reducer: ee.Reducer.mean(),
+
+      geometry: qw1,
+
+      scale: 30,
+
+      bestEffort: true,
+
+      maxPixels: 1e9
+
+    });
+
+  return ee.Feature(
+    null,
+    stats
+  ).set('Class', label);
+}
+
+//-----------------------------------------------------
+// CREATE FEATURES
+//-----------------------------------------------------
+var forestFeature =
+  getSignature(forest, 'Forest');
+
+var nonForestFeature =
+  getSignature(nonForest, 'NonForest');
+
+var cloudFeature =
+  getSignature(cloudMask, 'Cloud');
+
+var shadowFeature =
+  getSignature(shadowMask, 'Shadow');
+
+//-----------------------------------------------------
+// FEATURE COLLECTION
+//-----------------------------------------------------
+var spectraFC = ee.FeatureCollection([
+
+  forestFeature,
+
+  nonForestFeature,
+
+  cloudFeature,
+
+  shadowFeature
+
+]);
+
+//=====================================================
+// 11. SPECTRAL CHART
+//=====================================================
+
+// Set class names as feature IDs
+var chartFeatures = spectraFC.map(function(f) {
+
+  return f.set(
+    'system:index',
+    f.get('Class')
+  );
+
+});
+
+// Create chart
+var spectralChart = ui.Chart.feature
+  .byProperty(chartFeatures)
+
+  .setChartType('LineChart')
+
+  .setOptions({
+
+    title:
+      'Spectral Signature Curve',
+
+    hAxis: {
+      title: 'Sentinel-2 Bands'
+    },
+
+    vAxis: {
+      title: 'Reflectance'
+    },
+
+    lineWidth: 3,
+
+    pointSize: 6,
+
+    legend: {
+      position: 'right'
+    }
+
+  });
+
+// Print chart
+print(spectralChart);
+
+// 12. VISUALIZATION
+//=====================================================
+
+Map.centerObject(
+  qw1.geometry(),
+  10
+);
+
+
+//-----------------------------------------------------
+// INPUT IMAGE
+//-----------------------------------------------------
+Map.addLayer(
+  inputImage,
+  {
+    bands: ['B4','B3','B2'],
+    min: 0,
+    max: 3000
+  },
+  'Input Image Full ROI'
+);
+
+// ROI boundary
+Map.addLayer(
+  qw1.style({
+    color: 'red',
+    fillColor: '00000000',
+    width: 2
+  }),
+  {},
+  'ROI Boundary'
+);
+
+// Center map properly
+Map.centerObject(qw1, 9);
+//-----------------------------------------------------
+// CLOUD MASK
+//-----------------------------------------------------
+Map.addLayer(
+  cloudMask.selfMask(),
+  {
+    palette: ['white']
+  },
+  'Clouds'
+);
+
+//-----------------------------------------------------
+// SHADOW MASK
+//-----------------------------------------------------
+Map.addLayer(
+  shadowMask.selfMask(),
+  {
+    palette: ['black']
+  },
+  'Shadows'
+);
+
+//-----------------------------------------------------
+// CLOUD FREE COMPOSITE
+//-----------------------------------------------------
+Map.addLayer(
+  composite,
+  {
+    bands: ['B4','B3','B2'],
+    min: 0,
+    max: 0.3
+  },
+  'Cloud Free Composite'
+);
+
+//-----------------------------------------------------
+// NDVI
+//-----------------------------------------------------
+Map.addLayer(
+  ndvi,
+  {
+    min: 0,
+    max: 1,
+    palette: [
+      'white',
+      'yellow',
+      'green'
+    ]
+  },
+  'NDVI'
+);
+
+//-----------------------------------------------------
+// FOREST
+//-----------------------------------------------------
+Map.addLayer(
+  forest.selfMask(),
+  {
+    palette: ['darkgreen']
+  },
+  'Forest'
+);
+
+//-----------------------------------------------------
+// NON FOREST
+//-----------------------------------------------------
+Map.addLayer(
+  nonForest.selfMask(),
+  {
+    palette: ['yellow']
+  },
+  'NonForest'
+);
+
+//-----------------------------------------------------
+// ROI
+//-----------------------------------------------------
+Map.addLayer(
+  qw1,
+  {
+    color: 'red'
+  },
+  'ROI'
+);
+
+
+//=====================================================
+// EXPORT IMAGES WITH CONSISTENT DATA TYPE
+//=====================================================
+
+//-----------------------------------------------------
+// INPUT IMAGE
+//-----------------------------------------------------
+Export.image.toDrive({
+
+  image: inputImage
+    .select(['B8','B4','B3','B2'])
+    .multiply(0.1000)
+    .toByte(),
+
+  description: 'input_image',
+
+  folder: 'Resources',
+
+  fileNamePrefix: 'inputimage',
+
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+
+//-----------------------------------------------------
+// CLOUD FREE COMPOSITE
+//ram clicks
+
+Export.image.toDrive({
+
+  image: composite
+    .select(['B8','B4','B3','B2'])
+    .multiply(255)
+    .toByte(),
+
+  description: 'RGB_Display_Image',
+
+  folder: 'Resources',
+
+  fileNamePrefix: 'RGB_Display_Image',
+
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+
+//-----------------------------------------------------
+// NDVI
+//-----------------------------------------------------
+Export.image.toDrive({
+
+  image: ndvi
+    .unmask(-9999)
+    .toFloat(),
+
+  description: 'NDVI',
+
+  folder: 'Resources',
+
+  fileNamePrefix: 'NDVI',
+
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+
+//-----------------------------------------------------
+// CLOUD MASK
+//-----------------------------------------------------
+Export.image.toDrive({
+
+  image: cloudMask
+    .unmask(0)
+    .toByte(),
+
+  description: 'Cloud_Mask',
+
+  folder: 'GEE_Exports',
+
+  fileNamePrefix: 'Cloud_Mask',
+
+  //region: qw1,
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+//-----------------------------------------------------
+// SHADOW MASK
+//-----------------------------------------------------
+Export.image.toDrive({
+
+  image: shadowMask
+    .unmask(0)
+    .toByte(),
+
+  description: 'Shadow_Mask',
+
+  folder: 'GEE_Exports',
+
+  fileNamePrefix: 'Shadow_Mask',
+
+  //region: qw1,
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+//-----------------------------------------------------
+// FOREST MASK
+//-----------------------------------------------------
+Export.image.toDrive({
+
+  image: forest
+    .selfMask()
+    .toFloat(),
+
+  description: 'Forest_Mask',
+
+  folder: 'GEE_Exports',
+
+  fileNamePrefix: 'Forest_Mask',
+
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+
+//-----------------------------------------------------
+// NON-FOREST MASK
+//-----------------------------------------------------
+Export.image.toDrive({
+
+  image: nonForest
+    .selfMask()
+    .toFloat(),
+
+  description: 'NonForest_Mask',
+
+  folder: 'GEE_Exports',
+
+  fileNamePrefix: 'NonForest_Mask',
+
+  //region: qw1,
+  region: qw1.geometry(),
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+
+//=====================================================
+// CLOUD REMOVAL ACCURACY ASSESSMENT
+//=====================================================
+
+//-----------------------------------------------------
+// PIXEL AREA IMAGE
+//-----------------------------------------------------
+var pixelArea = ee.Image.pixelArea();
+
+//-----------------------------------------------------
+// TOTAL AREA
+//-----------------------------------------------------
+var totalArea = pixelArea.reduceRegion({
+
+  reducer: ee.Reducer.sum(),
+
+  geometry: qw1,
+
+  scale: 10,
+
+  maxPixels: 1e13
+
+});
+
+//-----------------------------------------------------
+// CLOUD AREA
+//-----------------------------------------------------
+var cloudArea = pixelArea
+  .updateMask(cloudMask)
+  
+  .reduceRegion({
+
+    reducer: ee.Reducer.sum(),
+
+    geometry: qw1,
+
+    scale: 10,
+
+    maxPixels: 1e13
+
+  });
+
+//-----------------------------------------------------
+// SHADOW AREA
+//-----------------------------------------------------
+var shadowArea = pixelArea
+  .updateMask(shadowMask)
+  .reduceRegion({
+
+    reducer: ee.Reducer.sum(),
+
+    geometry: qw1,
+
+    scale: 10,
+
+    maxPixels: 1e13
+
+  });
+
+//-----------------------------------------------------
+// AREA VALUES
+//-----------------------------------------------------
+var totalAreaValue = ee.Number(
+  totalArea.get('area')
+);
+
+var cloudAreaValue = ee.Number(
+  cloudArea.get('area')
+);
+
+var shadowAreaValue = ee.Number(
+  shadowArea.get('area')
+);
+
+//-----------------------------------------------------
+// CLEAR AREA
+//-----------------------------------------------------
+var clearAreaValue = totalAreaValue
+  .subtract(cloudAreaValue)
+  .subtract(shadowAreaValue);
+
+//-----------------------------------------------------
+// PIXEL ESTIMATION
+//-----------------------------------------------------
+var pixelSize = 10 * 10;
+
+var totalPixels = totalAreaValue
+  .divide(pixelSize);
+
+var cloudPixels = cloudAreaValue
+  .divide(pixelSize);
+
+var shadowPixels = shadowAreaValue
+  .divide(pixelSize);
+
+var clearPixels = clearAreaValue
+  .divide(pixelSize);
+
+//-----------------------------------------------------
+// PERCENTAGES
+//-----------------------------------------------------
+var cloudPercent = cloudAreaValue
+  .divide(totalAreaValue)
+  .multiply(100);
+
+var shadowPercent = shadowAreaValue
+  .divide(totalAreaValue)
+  .multiply(100);
+
+var clearPercent = clearAreaValue
+  .divide(totalAreaValue)
+  .multiply(100);
+
+//-----------------------------------------------------
+// CONVERT AREA TO sq km
+//-----------------------------------------------------
+var cloudAreaSqKm = ee.Number(
+  cloudArea.get('area')
+).divide(1e6);
+
+var shadowAreaSqKm = ee.Number(
+  shadowArea.get('area')
+).divide(1e6);
+
+//-----------------------------------------------------
+// CLOUD REMOVAL EFFICIENCY
+//-----------------------------------------------------
+var removalEfficiency = ee.Number(100)
+  .subtract(cloudPercent);
+
+//=====================================================
+// PRINT RESULTS
+//=====================================================
+
+print('==============================');
+
+print('TOTAL PIXELS', totalPixels);
+
+print('CLOUD PIXELS', cloudPixels);
+
+print('SHADOW PIXELS', shadowPixels);
+
+print('CLEAR PIXELS', clearPixels);
+
+print('------------------------------');
+
+print('CLOUD PERCENT (%)', cloudPercent);
+
+print('SHADOW PERCENT (%)', shadowPercent);
+
+print('CLEAR PERCENT (%)', clearPercent);
+
+print('------------------------------');
+
+print('CLOUD AREA (sq km)', cloudAreaSqKm);
+
+print('SHADOW AREA (sq km)', shadowAreaSqKm);
+
+print('------------------------------');
+
+print(
+  'CLOUD REMOVAL EFFICIENCY (%)',
+  removalEfficiency
+);
+
+print('==============================');
+
+//=====================================================
+// CREATE RESULT FEATURE TABLE
+//=====================================================
+
+var assessment = ee.Feature(null, {
+
+  'Total_Pixels': totalPixels,
+
+  'Cloud_Pixels': cloudPixels,
+
+  'Shadow_Pixels': shadowPixels,
+
+  'Clear_Pixels': clearPixels,
+
+  'Cloud_Percent': cloudPercent,
+
+  'Shadow_Percent': shadowPercent,
+
+  'Clear_Percent': clearPercent,
+
+  'Cloud_Area_sqkm': cloudAreaSqKm,
+
+  'Shadow_Area_sqkm': shadowAreaSqKm,
+
+  'Removal_Efficiency': removalEfficiency
+
+});
+
+var assessmentTable = ee.FeatureCollection([
+  assessment
+]);
+
+print(
+  'Accuracy Assessment Table',
+  assessmentTable
+);
+
+//=====================================================
+// EXPORT TABLE
+//=====================================================
+
+Export.table.toDrive({
+
+  collection: assessmentTable,
+
+  description: 'Cloud_Removal_Assessment',
+
+  folder: 'GEE_Exports',
+
+  fileNamePrefix: 'Cloud_Removal_Assessment',
+
+  fileFormat: 'CSV'
+
+});
+
